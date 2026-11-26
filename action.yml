@@ -1,0 +1,63 @@
+name: Run on a Figment Mac
+description: Run a job step on a real Mac rented by the hour from Figment. The Mac is ended after the step, also on failure or cancel.
+author: Figment
+branding:
+  icon: monitor
+  color: gray-dark
+
+inputs:
+  api-key:
+    description: Figment agent API key. Keep it in a repository secret, for example secrets.FIGMENT_API_KEY.
+    required: true
+  run:
+    description: Commands to run on the Mac, in bash with -e and -o pipefail, in the copy of the workspace.
+    required: true
+  accept-terms:
+    description: Must be "true". It accepts https://figment.so/terms, Apple's macOS software license agreement and the notice of the plan, for each Mac that the action orders.
+    required: true
+  plan:
+    description: Plan id from https://figment.so/api/agent/v1/offer, for example apple-silicon-vm, apple-silicon-vm-8gb or intel-vm.
+    default: apple-silicon-vm
+  max-minutes:
+    description: The Mac is ended at most this many minutes after the order. Also sets the credit that the run needs. The first hour is always billed.
+    default: '60'
+  min-credit-cents:
+    description: Refuse to order when the account has less credit than this, in cents. The action also refuses when the credit does not cover max-minutes.
+    default: '0'
+  upload:
+    description: Folder to copy to the Mac, relative to the workspace.
+    default: .
+  exclude:
+    description: Patterns to leave out of the copy, one per line (tar --exclude).
+    default: ''
+  download:
+    description: Paths or globs on the Mac, relative to the copy of the workspace, to copy back after the run. One per line. Quote a path that has spaces.
+    default: ''
+  download-to:
+    description: Local folder for the downloaded files and figment-mac.log, relative to the workspace.
+    default: figment-mac-output
+  forward-env:
+    description: Names of environment variables of this step to set on the Mac, one per line or comma-separated.
+    default: ''
+  sweep:
+    description: End Macs that earlier runs of this action left running past their deadline (for example after a runner crash).
+    default: 'true'
+  api-url:
+    description: API base URL. Change it only for tests.
+    default: https://figment.so/api/agent/v1
+
+outputs:
+  mac-id:
+    description: Id of the Mac that ran the step.
+  exit-code:
+    description: Exit code of the commands on the Mac (124 when max-minutes stopped them).
+  spent-cents:
+    description: Credit that the Mac used, in cents.
+  output-dir:
+    description: Local folder with the downloaded files and figment-mac.log.
+
+runs:
+  using: node24
+  main: src/main.js
+  post: src/post.js
+  post-if: always()

@@ -1,0 +1,14 @@
+{
+  "name": "run-on-mac",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GitHub Action: run a job step on a Mac rented by the hour from Figment.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
