@@ -49,17 +49,11 @@ export function client({ baseUrl = DEFAULT_API_URL, apiKey, retryMs = 3000 }) {
         order: (body, idempotencyKey) => call('POST', '/macs', { body, idempotencyKey }),
         mac: id => call('GET', `/macs/${id}`),
         access: id => call('POST', `/macs/${id}/access`, { body: { login: true } }),
-        // End the Mac and its billing, for good. Today POST /macs/{id}/stop ends a rental.
-        // When stop becomes a pause that keeps the disk, DELETE /macs/{id} ends a Mac; until
-        // then the API answers DELETE with 405. So: DELETE first, and stop only after a 405.
-        async end(id) {
-            try {
-                return { ...(await call('DELETE', `/macs/${id}`)), ended_with: 'delete' };
-            } catch (err) {
-                if (err.status !== 405) throw err;
-            }
-            return { ...(await call('POST', `/macs/${id}/stop`, { body: {} })), ended_with: 'stop' };
-        },
+        // Delete: the Mac, its disk and its billing end at once. For a Mac that this action ordered.
+        end: id => call('DELETE', `/macs/${id}`),
+        // Stop keeps the Mac and its files and stops billing; start continues the same Mac.
+        stop: id => call('POST', `/macs/${id}/stop`, { body: {} }),
+        start: id => call('POST', `/macs/${id}/start`, { body: {} }),
     };
 }
 

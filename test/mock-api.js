@@ -8,13 +8,13 @@ export const API_KEY = 'fig_test_0123456789abcdef0123456789abcdef';
 const ACTIVE = ['provisioning', 'ready'];
 
 export async function startMockApi({
-    credit = 1000, available = {}, readyAfterPolls = 2, accessDelays = 1, deleteRoute = false,
+    credit = 1000, available = {}, readyAfterPolls = 2, accessDelays = 1,
     ssh, password, macs = [],
 } = {}) {
     const offer = JSON.parse(readFileSync(new URL('./fixtures/offer.json', import.meta.url)));
     for (const plan of offer.plans) if (plan.id in available) plan.available_now = available[plan.id];
     const state = { credit, macs: new Map(macs.map(m => [m.id, { polls: 0, accessCalls: 0, spent_cents: 0, ...m }])), orders: new Map(), calls: [] };
-    const view = m => ({ id: m.id, plan: m.plan, period: 'hourly', label: m.label || null, state: m.state, state_reason: null, spent_cents: m.spent_cents, credit_cents: state.credit });
+    const view = m => ({ id: m.id, plan: m.plan, period: 'hourly', label: m.label || null, state: m.state, state_reason: null, spent_cents: m.spent_cents, can_start: m.state === 'stopped' && m.can_start !== false, credit_cents: state.credit });
 
     const server = http.createServer(async (req, res) => {
         let raw = '';
@@ -51,14 +51,13 @@ export async function startMockApi({
             state.orders.set(key, mac.id);
             return send(201, { ...view(mac), next: 'mock: read GET /macs/{id} until state is "ready".' });
         }
-        const match = /^\/macs\/(rent_[a-f0-9]{48})(?:\/(access|stop))?$/.exec(path);
+        const match = /^\/macs\/(rent_[a-f0-9]{48})(?:\/(access|stop|start))?$/.exec(path);
         if (!match) return fail(404, 'not_found');
         const mac = state.macs.get(match[1]);
         if (!mac) return fail(404, 'mac_missing');
         if (!match[2]) {
             if (req.method === 'DELETE') {
-                // Today the API has no DELETE and answers 405. deleteRoute: true is the API after stop becomes a pause.
-                if (!deleteRoute) return fail(405, 'method_not_allowed');
+                mac.deletes = (mac.deletes || 0) + 1;
                 mac.state = 'deleted';
                 return send(200, view(mac));
             }
@@ -71,6 +70,16 @@ export async function startMockApi({
             mac.accessCalls++;
             if (mac.accessCalls <= accessDelays) return send(200, { id: mac.id, state: 'ready', ssh: { ...ssh, status: 'enable_remote_login' }, login: { available: false, reason: 'desktop_preparing' } });
             return send(200, { id: mac.id, state: 'ready', ssh: { ...ssh, status: 'ready' }, ssh_key: 'none', login: { available: true, account_name: ssh.username, password, expires_at: null } });
+        }
+        if (match[2] === 'start') {
+            if (mac.state !== 'stopped' || mac.can_start === false) return fail(409, 'start_unavailable');
+            const plan = offer.plans.find(p => p.id === mac.plan);
+            if (state.credit < plan.prices_cents.hour) return fail(402, 'credit_required');
+            state.credit -= plan.prices_cents.hour;
+            mac.spent_cents += plan.prices_cents.hour;
+            mac.starts = (mac.starts || 0) + 1;
+            Object.assign(mac, { state: 'provisioning', polls: 0, accessCalls: 0 });
+            return send(200, view(mac));
         }
         mac.stops = (mac.stops || 0) + 1;
         if (ACTIVE.includes(mac.state)) mac.state = 'stopped';

@@ -47,10 +47,11 @@ function step(script, env, { onStart } = {}) {
     });
 }
 
-async function runAction(t, { api: apiOptions = {}, inputs = {}, env = {}, onMainStart } = {}) {
-    const ctx = setup(t, apiOptions);
-    const api = await startMockApi(ctx.apiOptions);
-    t.after(() => api.close());
+// ctx and mock: pass the ones of an earlier run to run again on the same Mac and API.
+async function runAction(t, { api: apiOptions = {}, inputs = {}, env = {}, onMainStart, ctx: given, mock } = {}) {
+    const ctx = given || setup(t, apiOptions);
+    const api = mock || await startMockApi(ctx.apiOptions);
+    if (!mock) t.after(() => api.close());
     const files = { GITHUB_OUTPUT: path.join(ctx.dir, 'output'), GITHUB_STATE: path.join(ctx.dir, 'state') };
     const base = {
         PATH: `${ctx.bin}:${process.env.PATH}`, HOME: process.env.HOME,
@@ -114,11 +115,11 @@ test('orders a Mac, runs the commands, brings files back and ends the Mac', asyn
     assert.ok(r.sshLog.every(entry => !entry.args.join(' ').includes('horse')));
     assert.equal(r.sshLog.filter(entry => entry.password).length, 1, 'one password sign-in, then the key');
 
-    // Ended once by the main step (DELETE answers 405 today, so stop), not again by the post step.
-    assert.equal(mac.state, 'stopped');
-    assert.equal(mac.stops, 1);
-    assert.equal(r.api.calls('DELETE').length, 1);
-    assert.match(r.post.out, /already ended \(stopped\)/);
+    // Deleted once by the main step (a Mac that the action ordered is not kept), not again by the post step.
+    assert.equal(mac.state, 'deleted');
+    assert.equal(mac.deletes, 1);
+    assert.equal(mac.stops || 0, 0);
+    assert.match(r.post.out, /already ended \(deleted\)/);
 });
 
 test('a failing command fails the step, still brings files back and ends the Mac', async t => {
@@ -130,7 +131,7 @@ test('a failing command fails the step, still brings files back and ends the Mac
     assert.equal(r.outputs['exit-code'], '7');
     assert.match(r.main.out, /failed on the Mac with exit code 7/);
     assert.equal(readFileSync(path.join(r.ws, 'figment-mac-output', 'crash.txt'), 'utf8'), 'partial log\n');
-    assert.equal(oneMac(r.api).state, 'stopped');
+    assert.equal(oneMac(r.api).state, 'deleted');
 });
 
 test('max-minutes stops a long command and ends the Mac', async t => {
@@ -141,7 +142,7 @@ test('max-minutes stops a long command and ends the Mac', async t => {
     assert.equal(r.main.code, 1);
     assert.equal(r.outputs['exit-code'], '124');
     assert.match(r.main.out, /ran past max-minutes/);
-    assert.equal(oneMac(r.api).state, 'stopped');
+    assert.equal(oneMac(r.api).state, 'deleted');
 });
 
 test('refuses to order when the credit does not cover max-minutes', async t => {
@@ -198,17 +199,56 @@ test('a cancel ends the Mac at once, and the post step finds it ended', async t 
     assert.match(r.main.out, /Got SIGINT/);
     assert.ok(existsSync(path.join(r.home, 'started')));
     const mac = oneMac(r.api);
-    assert.equal(mac.state, 'stopped');
-    assert.equal(mac.stops, 1);
+    assert.equal(mac.state, 'deleted');
+    assert.equal(mac.deletes, 1);
     assert.match(r.post.out, /already ended/);
 });
 
-test('after stop becomes a pause, the Mac is ended with DELETE and not stopped', async t => {
-    const r = await runAction(t, { api: { available: { 'apple-silicon-vm': true }, deleteRoute: true } });
-    assert.equal(r.main.code, 0, r.main.out);
-    const mac = oneMac(r.api);
-    assert.equal(mac.state, 'deleted');
-    assert.equal(mac.stops, 0);
+test('a prepared Mac (mac-id) is started, used, and stopped again with its files; never deleted', async t => {
+    const id = `rent_${'c'.repeat(48)}`;
+    const ctx = setup(t, { macs: [{ id, plan: 'apple-silicon-vm-8gb', label: 'xcode mac', state: 'stopped', spent_cents: 500 }] });
+    writeFileSync(path.join(ctx.home, 'xcode-installed'), 'yes\n');
+    const mock = await startMockApi(ctx.apiOptions);
+    t.after(() => mock.close());
+    const inputs = { 'mac-id': id, run: 'cat "$HOME/xcode-installed"\nls' };
+    const first = await runAction(t, { ctx, mock, inputs });
+    assert.equal(first.main.code, 0, first.main.out);
+    assert.equal(first.post.code, 0, first.post.out);
+    const mac = mock.state.macs.get(id);
+    assert.equal(mac.state, 'stopped');
+    assert.deepEqual([mac.starts, mac.stops, mac.deletes || 0], [1, 1, 0]);
+    assert.equal(first.outputs['mac-id'], id);
+    assert.equal(first.outputs['spent-cents'], '80', 'only this run, not the earlier spend of the Mac');
+    assert.equal(mock.calls('POST', '/macs').length, 0, 'nothing is ordered');
+    assert.match(first.main.out, /stopped and kept/);
+    assert.match(readFileSync(path.join(ctx.ws, 'figment-mac-output', 'figment-mac.log'), 'utf8'), /^yes$/m);
+
+    // A second run on the same Mac: the files stay, and the action's old SSH key is replaced.
+    const second = await runAction(t, { ctx, mock, inputs });
+    assert.equal(second.main.code, 0, second.main.out);
+    assert.deepEqual([mac.starts, mac.stops, mac.deletes || 0], [2, 2, 0]);
+    const keys = readFileSync(path.join(ctx.home, '.ssh', 'authorized_keys'), 'utf8').trim().split('\n');
+    assert.equal(keys.filter(k => k.endsWith(' figment-run-on-mac')).length, 1);
+});
+
+test('a prepared Mac that cannot start is refused before anything is billed', async t => {
+    const id = `rent_${'d'.repeat(48)}`;
+    const r = await runAction(t, { api: { macs: [{ id, plan: 'apple-silicon-vm', state: 'stopped', can_start: false }] }, inputs: { 'mac-id': id } });
+    assert.equal(r.main.code, 1);
+    assert.match(r.main.out, /cannot start again/);
+    assert.equal(r.api.calls('POST', /\/start$/).length, 0);
+    assert.match(r.post.out, /No Mac was ordered/);
+});
+
+test('the post step stops (not deletes) a prepared Mac that the main step left running', async t => {
+    const ctx = setup(t);
+    const id = `rent_${'e'.repeat(48)}`;
+    const api = await startMockApi({ ...ctx.apiOptions, macs: [{ id, plan: 'apple-silicon-vm', state: 'ready' }] });
+    t.after(() => api.close());
+    const post = await step('post.js', { PATH: process.env.PATH, 'INPUT_API-KEY': API_KEY, 'INPUT_API-URL': api.url, STATE_mac_id: id, STATE_mode: 'reuse' });
+    assert.equal(post.code, 0, post.out);
+    assert.equal(api.state.macs.get(id).state, 'stopped');
+    assert.equal(api.state.macs.get(id).deletes || 0, 0);
 });
 
 test('the post step finds a Mac by its label when the main step died before saving its id', async t => {
@@ -223,7 +263,7 @@ test('the post step finds a Mac by its label when the main step died before savi
     t.after(() => api.close());
     const post = await step('post.js', { PATH: process.env.PATH, 'INPUT_API-KEY': API_KEY, 'INPUT_API-URL': api.url, STATE_label: label });
     assert.equal(post.code, 0, post.out);
-    assert.equal(api.state.macs.get(id).state, 'stopped');
+    assert.equal(api.state.macs.get(id).state, 'deleted');
     assert.equal(api.state.macs.get(other).state, 'ready');
 });
 
@@ -238,6 +278,6 @@ test('the sweep ends only Macs of this action that are long past their deadline'
     // Credit too low for a new order: the run stops after the sweep.
     const r = await runAction(t, { api: { macs, credit: 10, available: { 'apple-silicon-vm': true } } });
     assert.equal(r.main.code, 1);
-    assert.deepEqual([...r.api.state.macs.values()].map(m => m.state), ['stopped', 'ready', 'ready']);
+    assert.deepEqual([...r.api.state.macs.values()].map(m => m.state), ['deleted', 'ready', 'ready']);
     assert.match(r.main.out, /of an earlier run is still running after its deadline/);
 });

@@ -1,5 +1,6 @@
 // Post step. GitHub runs it after the job, also when the job failed or was cancelled
-// (post-if: always()). It ends the Mac that the main step ordered, if it still runs.
+// (post-if: always()). It deletes the Mac that the main step ordered, or stops (and keeps)
+// the prepared Mac of mac-id, if it still runs.
 import * as gha from './gha.js';
 import { client, ACTIVE, DEFAULT_API_URL } from './figment.js';
 
@@ -12,6 +13,7 @@ async function post() {
     const apiKey = gha.input('api-key');
     gha.mask(apiKey);
     const api = client({ baseUrl: gha.input('api-url') || DEFAULT_API_URL, apiKey });
+    const reuse = gha.state('mode') === 'reuse';
 
     // The main step can stop between the order and the save of the Mac id. Then the label finds it.
     const ids = macId ? [macId]
@@ -24,8 +26,8 @@ async function post() {
         let lastError;
         for (let attempt = 1; attempt <= 3; attempt++) {
             try {
-                const ended = await api.end(id);
-                gha.info(`Mac ${id} ended (${ended.state}).`);
+                const ended = reuse ? await api.stop(id) : await api.end(id);
+                gha.info(`Mac ${id} ${reuse ? 'stopped and kept' : 'deleted'} (${ended.state}).`);
                 lastError = null;
                 break;
             } catch (err) {

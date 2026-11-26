@@ -18,8 +18,11 @@ inputs:
   plan:
     description: Plan id from https://figment.so/api/agent/v1/offer, for example apple-silicon-vm, apple-silicon-vm-8gb or intel-vm.
     default: apple-silicon-vm
+  mac-id:
+    description: Use this prepared Mac of the account (for example one with Xcode) instead of a new one. The action starts it if it is stopped, and stops it at the end; it keeps its files and is never deleted.
+    default: ''
   max-minutes:
-    description: The Mac is ended at most this many minutes after the order. Also sets the credit that the run needs. The first hour is always billed.
+    description: The Mac is ended (a new Mac deleted, a prepared Mac stopped) at most this many minutes after the order or start. Also sets the credit that the run needs. The first hour is always billed.
     default: '60'
   min-credit-cents:
     description: Refuse to order when the account has less credit than this, in cents. The action also refuses when the credit does not cover max-minutes.
@@ -52,7 +55,7 @@ outputs:
   exit-code:
     description: Exit code of the commands on the Mac (124 when max-minutes stopped them).
   spent-cents:
-    description: Credit that the Mac used, in cents.
+    description: Credit that this run used, in cents.
   output-dir:
     description: Local folder with the downloaded files and figment-mac.log.
 

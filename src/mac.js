@@ -53,7 +53,8 @@ export class Mac {
             '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4', '-o', 'LogLevel=ERROR'];
     }
 
-    // Sign in one time with the password and add a new key to ~/.ssh/authorized_keys.
+    // Sign in one time with the password and add a new key to ~/.ssh/authorized_keys. A key of
+    // an earlier run (same comment) is replaced, so a prepared Mac does not collect old keys.
     async installKey(password) {
         const keygen = await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'figment-run-on-mac', '-f', this.key]);
         if (keygen.code !== 0) throw new Error('ssh-keygen could not make a key.');
@@ -62,7 +63,8 @@ export class Mac {
         chmodSync(askpass, 0o700);
         const env = { ...process.env, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: 'force', DISPLAY: process.env.DISPLAY || ':0', FIGMENT_MAC_PASSWORD: password };
         const args = [...this.common, '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive',
-            '-o', 'NumberOfPasswordPrompts=1', this.dest, 'umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys'];
+            '-o', 'NumberOfPasswordPrompts=1', this.dest,
+            'umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; grep -v " figment-run-on-mac$" ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.new; cat >> ~/.ssh/authorized_keys.new && mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys'];
         const result = await run('ssh', args, { env, input: readFileSync(`${this.key}.pub`), children: this.children });
         return result.code === 0;
     }
