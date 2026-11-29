@@ -1,0 +1,68 @@
+name: Live test
+# Runs the published action (figment-so/run-on-mac@v1) against the real Figment service,
+# on a real rented Mac. Manual only. FIGMENT_API_KEY is the key of an internal test account.
+on:
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: Plan id from https://figment.so/api/agent/v1/offer
+        default: apple-silicon-vm
+      max-minutes:
+        description: The Mac is deleted at most this many minutes after the order
+        default: '30'
+
+permissions:
+  contents: read
+
+concurrency: figment-live-test
+
+jobs:
+  swift-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Make a small Swift package
+        run: |
+          mkdir -p hello/Sources/hello
+          cat > hello/Package.swift <<'EOF'
+          // swift-tools-version:5.9
+          import PackageDescription
+          let package = Package(name: "hello", targets: [.executableTarget(name: "hello")])
+          EOF
+          cat > hello/Sources/hello/main.swift <<'EOF'
+          import Foundation
+          print("Hello from \(ProcessInfo.processInfo.operatingSystemVersionString)")
+          EOF
+
+      - id: mac
+        uses: figment-so/run-on-mac@v1
+        with:
+          api-key: ${{ secrets.FIGMENT_API_KEY }}
+          accept-terms: 'true'
+          plan: ${{ inputs.plan }}
+          max-minutes: ${{ inputs.max-minutes }}
+          forward-env: GREETING
+          run: |
+            sw_vers
+            uname -m
+            test "$GREETING" = "from the runner"
+            xcode-select -p
+            cd hello
+            swift build -c release
+            .build/release/hello | tee ../out.txt
+          download: out.txt
+        env:
+          GREETING: from the runner
+
+      - name: Check the results
+        run: |
+          echo "mac-id=${{ steps.mac.outputs.mac-id }} exit-code=${{ steps.mac.outputs.exit-code }} spent-cents=${{ steps.mac.outputs.spent-cents }}"
+          test "${{ steps.mac.outputs.exit-code }}" = "0"
+          grep -q "Hello from" "${{ steps.mac.outputs.output-dir }}/out.txt"
+          cat "${{ steps.mac.outputs.output-dir }}/out.txt"
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: figment-mac-output
+          path: figment-mac-output
