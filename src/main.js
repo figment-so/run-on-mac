@@ -1,18 +1,22 @@
-// Main step: order an hourly Mac, copy the workspace to it, run the commands over SSH,
-// copy files back, and end the Mac. The post step (post.js) ends the Mac again if this
-// step stops early (a crash, a cancel, a runner that dies).
+// Main step: use the Mac that this action keeps for the repository (or order a new hourly
+// Mac), copy the workspace to it, run the commands over SSH, copy files back, and stop the
+// Mac. The API cannot delete a Mac: a stopped Mac is deleted by its auto-delete time, or by
+// hand in the dashboard. The post step (post.js) stops the Mac again if this step stops
+// early (a crash, a cancel, a runner that dies).
 import { createWriteStream, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import * as gha from './gha.js';
-import { client, ApiError, ACTIVE, ENDED, LABEL, DEFAULT_API_URL, dollars } from './figment.js';
+import { client, ApiError, ACTIVE, ENDED, LABEL, POOL_LABEL, poolKey, DEFAULT_API_URL, dollars } from './figment.js';
 import { Mac, REMOTE_DIR, missingTools, shellQuote } from './mac.js';
 
 // The guide asks for at most one read of a Mac every 30 seconds.
 const POLL_MS = Number(process.env.FIGMENT_TEST_POLL_MS) || 30_000;
-// A Mac of an earlier run is ended at the next run only this long after its deadline.
+// A Mac of an earlier run is stopped at the next run only this long after its deadline.
 const SWEEP_GRACE_MS = 15 * 60_000;
+// A run uses a Mac for at most max-minutes, and max-minutes is at most 24 hours.
+const MAX_RUN_MS = 1440 * 60_000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 class Stop extends Error {}
@@ -28,12 +32,19 @@ function readInputs() {
     if (!(maxMinutes > 0 && maxMinutes <= 1440)) stop('max-minutes must be a number above 0 and at most 1440.');
     if (!(Number.isSafeInteger(minCredit) && minCredit >= 0)) stop('min-credit-cents must be a whole number of cents.');
     if (gha.input('mac-id') && !/^rent_[a-f0-9]{48}$/.test(gha.input('mac-id'))) stop('mac-id is the id of a Mac of this account, "rent_" and 48 hex digits.');
+    const autoDeleteText = (gha.input('auto-delete-minutes') || '').trim();
+    let autoDelete = null;
+    if (autoDeleteText !== '') {
+        autoDelete = Number(autoDeleteText);
+        if (!Number.isSafeInteger(autoDelete) || autoDelete > 525600) stop('auto-delete-minutes must be a whole number: -1 (keep the Mac until you delete it in the dashboard), 0, or minutes up to 525600.');
+        if (autoDelete < 0) autoDelete = -1;
+    }
     return {
         apiKey: gha.input('api-key', { required: true }),
         run: gha.input('run', { required: true }),
         plan: gha.input('plan') || 'apple-silicon-vm',
         macId: gha.input('mac-id'),
-        maxMinutes, minCredit,
+        maxMinutes, minCredit, autoDelete,
         upload: path.resolve(workspace, gha.input('upload') || '.'),
         exclude: gha.lines(gha.input('exclude')),
         download: gha.lines(gha.input('download')),
@@ -59,22 +70,34 @@ function orderBody(plan, label) {
     return body;
 }
 
-// End Macs that earlier runs of this action left behind (a runner that died before its
-// post step). Only Macs with this action's label whose deadline passed long ago.
-async function sweep(api, macs = []) {
-    for (const mac of macs) {
-        const deadline = Number(LABEL.exec(mac.label || '')?.[1]) * 1000;
-        if (!deadline || !ACTIVE.includes(mac.state) || Date.now() < deadline + SWEEP_GRACE_MS) continue;
-        gha.warning(`Mac ${mac.id} (${mac.label}) of an earlier run is still running after its deadline. Ending it.`);
-        await api.end(mac.id).catch(err => gha.warning(`Could not end ${mac.id}: ${err.message}`));
+// What happens to a stopped Mac, for the log.
+function keepText(autoDelete) {
+    if (!(Number.isSafeInteger(autoDelete) && autoDelete >= 0)) return 'It is kept until you delete it in the dashboard (free for 24 hours, then 1/4 of the daily price per day).';
+    const when = autoDelete <= 1440 ? 'when its free 24 hours end' : `${autoDelete} minutes after the stop (the first 24 hours are free)`;
+    return `It is deleted ${when}, unless a later run starts it first.`;
+}
+
+// Stop Macs that earlier runs of this action left running (a runner that died before its
+// post step): Macs with a 1.0 label whose deadline passed long ago, and this repository's
+// Macs that run longer than any run can.
+async function sweep(api, macs, key, autoDelete) {
+    for (const mac of macs || []) {
+        if (!ACTIVE.includes(mac.state)) continue;
+        const oldDeadline = Number(LABEL.exec(mac.label || '')?.[1]) * 1000;
+        const started = Date.parse(mac.last_started_at || mac.ready_at || mac.created_at);
+        const ours = POOL_LABEL.exec(mac.label || '')?.[1] === key && Number.isFinite(started);
+        const deadline = oldDeadline || (ours ? started + MAX_RUN_MS : 0);
+        if (!deadline || Date.now() < deadline + SWEEP_GRACE_MS) continue;
+        gha.warning(`Mac ${mac.id} (${mac.label}) of an earlier run is still running after its deadline. Stopping it.`);
+        await api.stop(mac.id, oldDeadline ? 0 : autoDelete).catch(err => gha.warning(`Could not stop ${mac.id}: ${err.message}`));
     }
 }
 
-// A new hourly Mac. Its label carries the deadline, for the sweep of a later run.
-async function orderNew(api, offer, plan, opts, deadline) {
+// A new hourly Mac. Its label names the repository and plan (key), so later runs use it again.
+async function orderNew(api, offer, plan, opts, key) {
     const run = `${process.env.GITHUB_RUN_ID || '0'}-${process.env.GITHUB_RUN_ATTEMPT || '1'}`;
     const nonce = randomBytes(12).toString('hex');
-    const label = `gha-${run}-${nonce.slice(0, 6)}-u${Math.floor(deadline / 1000)}`;
+    const label = `gha-r-${key}-${nonce.slice(0, 6)}`;
     gha.saveState('label', label);
     gha.info(`accept-terms: true accepts https://figment.so/terms and Apple's macOS software license agreement (${offer.apple_software_license?.url || 'https://www.apple.com/legal/sla/'}) for this account.`);
     if (plan.allocation_disclosure?.text) gha.info(`Plan notice (${plan.allocation_disclosure.version}): ${plan.allocation_disclosure.text}`);
@@ -130,55 +153,65 @@ async function main() {
     if (missing) stop(`${missing} Nothing was ordered.`);
     const api = client({ baseUrl: opts.apiUrl, apiKey: opts.apiKey });
     const children = new Set();
-    // A prepared Mac (mac-id) is stopped at the end and kept with its files. A new Mac is deleted.
-    const reuse = !!opts.macId;
+    // The prepared Mac of mac-id is kept after the stop unless auto-delete-minutes is set. A Mac
+    // that this action orders is deleted when its free 24 hours end, unless auto-delete-minutes
+    // says otherwise. Every Mac is stopped at the end, never deleted: the API cannot delete.
+    const prepared = !!opts.macId;
+    const key = poolKey(process.env.GITHUB_REPOSITORY || 'local', opts.plan);
+    const autoDelete = prepared ? (opts.autoDelete ?? -1) : (opts.autoDelete ?? 0);
+    gha.saveState('auto_delete', String(autoDelete));
     let macId = null;
     let spentBefore = 0;
     let ending = null;
-    // End the Mac once, from whichever path gets here first.
+    // Stop the Mac once, from whichever path gets here first.
     const endMac = () => ending || (ending = (async () => {
         if (!macId) return null;
         try {
-            const ended = reuse ? await api.stop(macId) : await api.end(macId);
+            const ended = await api.stop(macId, autoDelete);
             gha.saveState('ended', 'true');
             const spent = Math.max(0, (ended.spent_cents || 0) - spentBefore);
-            gha.info(`Mac ${macId} ${reuse ? 'stopped and kept' : 'deleted'} (${ended.state}). This run cost ${dollars(spent)}.`);
+            gha.info(`Mac ${macId} stopped (${ended.state}). ${keepText(autoDelete)} This run cost ${dollars(spent)}.`);
             gha.setOutput('spent-cents', spent);
             return ended;
         } catch (err) {
-            gha.warning(`Could not ${reuse ? 'stop' : 'delete'} Mac ${macId} now (${err.message}). The post step tries again.`);
+            gha.warning(`Could not stop Mac ${macId} now (${err.message}). The post step tries again.`);
             return null;
         }
     })());
     for (const signal of ['SIGINT', 'SIGTERM']) {
         process.on(signal, async () => {
-            gha.warning(`Got ${signal}: the job was cancelled. ${reuse ? 'Stopping' : 'Deleting'} the Mac.`);
+            gha.warning(`Got ${signal}: the job was cancelled. Stopping the Mac.`);
             for (const child of children) child.kill('SIGTERM');
             await Promise.race([endMac(), sleep(20_000)]);
             process.exit(1);
         });
     }
 
-    // 1. The live offer and the account. End Macs that earlier runs left behind.
+    // 1. The live offer and the account. Stop Macs that earlier runs left running.
     const offer = await api.offer();
     const account = await api.account();
-    if (opts.sweep) await sweep(api, account.macs);
-    const nothing = reuse ? 'Nothing was started' : 'Nothing was ordered';
+    if (opts.sweep) await sweep(api, account.macs, key, autoDelete);
 
-    // 2. The Mac: a prepared Mac of this account, or a new hourly Mac of the plan.
-    const prepared = reuse ? await api.mac(opts.macId) : null;
-    const plan = offer.plans.find(p => p.id === (reuse ? prepared.plan : opts.plan));
-    if (!plan) stop(`Plan "${reuse ? prepared.plan : opts.plan}" is not in the offer. Plans: ${offer.plans.map(p => p.id).join(', ')}.`);
-    if (reuse) {
-        if (!['stopped', 'ready', 'provisioning'].includes(prepared.state)) stop(`Mac ${prepared.id} is ${prepared.state}. Only a stopped or running Mac can be used again.`);
-        if (prepared.state === 'stopped' && prepared.can_start === false) stop(`Mac ${prepared.id} cannot start again (its data is deleted, or its keep time ended).`);
-    } else {
+    // 2. The Mac: the prepared Mac of mac-id, a stopped Mac that this action used before for
+    // this repository and plan, or a new hourly Mac of the plan.
+    let mac = prepared ? await api.mac(opts.macId)
+        : (account.macs || []).find(m => POOL_LABEL.exec(m.label || '')?.[1] === key && m.plan === opts.plan && m.state === 'stopped' && m.can_start === true) || null;
+    const planId = prepared ? mac.plan : opts.plan;
+    const plan = offer.plans.find(p => p.id === planId);
+    if (!plan) stop(`Plan "${planId}" is not in the offer. Plans: ${offer.plans.map(p => p.id).join(', ')}.`);
+    if (prepared) {
+        if (!['stopped', 'ready', 'provisioning'].includes(mac.state)) stop(`Mac ${mac.id} is ${mac.state}. Only a stopped or running Mac can be used again.`);
+        if (mac.state === 'stopped' && mac.can_start === false) stop(`Mac ${mac.id} cannot start again (its data is deleted, or its keep time ended).`);
+    }
+    const nothing = mac ? 'Nothing was started' : 'Nothing was ordered';
+    const checkOrderable = () => {
         if (!plan.periods_for_agents?.includes('hourly')) stop(`Plan "${plan.id}" cannot be rented by the hour through the API.`);
         if (plan.available_now === false) {
             const free = offer.plans.filter(p => p.available_now).map(p => p.id);
-            stop(`No ${plan.name} is free now. ${nothing}. Try again later${free.length ? `, or use plan: ${free.join(' or ')}` : ''}.`);
+            stop(`No ${plan.name} is free now. Nothing was ordered. Try again later${free.length ? `, or use plan: ${free.join(' or ')}` : ''}.`);
         }
-    }
+    };
+    if (!mac) checkOrderable();
 
     // 3. The credit guard.
     const hour = plan.prices_cents.hour;
@@ -190,31 +223,41 @@ async function main() {
             + 'Buy credit with POST /credit (https://figment.so/agents.md), or lower max-minutes.');
     }
 
-    // 4a. A prepared Mac: start it if it is stopped.
+    // 4a. A Mac used again: start it if it is stopped. Another run can start the same kept Mac
+    // first; then this run orders its own Mac.
     const deadline = Date.now() + opts.maxMinutes * 60_000;
-    if (reuse) {
-        macId = prepared.id;
-        spentBefore = prepared.spent_cents || 0;
-        gha.saveState('mode', 'reuse');
-        gha.saveState('mac_id', macId);
-        gha.setOutput('mac-id', macId);
-        if (prepared.state === 'stopped') {
-            gha.info(`Starting the prepared Mac ${macId} (${plan.id}, ${dollars(hour)}/h). It is stopped again at the end and keeps its files.`);
+    if (mac) {
+        const which = prepared ? 'prepared' : 'kept';
+        if (mac.state === 'stopped') {
+            gha.info(`Starting the ${which} Mac ${mac.id} (${plan.id}, ${dollars(hour)}/h). It is stopped again at the end and keeps its files.`);
             try {
-                await api.start(macId);
+                const started = await api.start(mac.id);
+                if (!prepared && started.already_running) { gha.info(`Another run started Mac ${mac.id} first. Ordering a new Mac.`); mac = null; }
             } catch (err) {
                 if (err.code === 'credit_required') stop(`Not enough credit to start the Mac: ${err.message}`);
-                throw err;
+                if (err.code === 'mac_limit_reached') stop(`${err.message} Each account runs at most ${offer.limits?.running_macs_per_account ?? 2} Macs at one time.`);
+                if (prepared || err.code !== 'start_unavailable') throw err;
+                gha.info(`The kept Mac ${mac.id} cannot start again. Ordering a new Mac.`);
+                mac = null;
             }
-        } else gha.info(`The prepared Mac ${macId} runs already. It is stopped at the end and keeps its files.`);
+            if (!mac) checkOrderable();
+        } else gha.info(`The prepared Mac ${mac.id} runs already. It is stopped at the end and keeps its files.`);
+        if (mac) {
+            macId = mac.id;
+            spentBefore = mac.spent_cents || 0;
+            gha.saveState('mode', prepared ? 'prepared' : 'kept');
+            gha.saveState('mac_id', macId);
+            gha.setOutput('mac-id', macId);
+        }
     }
 
     // 4b. A new Mac.
-    if (!reuse) {
-        macId = (await orderNew(api, offer, plan, opts, deadline)).id;
+    if (!mac) {
+        macId = (await orderNew(api, offer, plan, opts, key)).id;
+        gha.saveState('mode', 'new');
         gha.saveState('mac_id', macId);
         gha.setOutput('mac-id', macId);
-        gha.info(`Ordered Mac ${macId}.`);
+        gha.info(`Ordered Mac ${macId}. At the end it is stopped, and later runs of this repository use it again. ${keepText(autoDelete)}`);
     }
 
     let exitCode = 1;

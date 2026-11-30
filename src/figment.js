@@ -1,6 +1,7 @@
 // A small client for the Figment agent API. Guide: https://figment.so/agents.md
+import { createHash } from 'node:crypto';
 export const DEFAULT_API_URL = 'https://figment.so/api/agent/v1';
-const USER_AGENT = 'figment-run-on-mac/1 (+https://github.com/figment-so/run-on-mac)';
+const USER_AGENT = 'figment-run-on-mac/1.2 (+https://github.com/figment-so/run-on-mac)';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class ApiError extends Error {
@@ -13,8 +14,8 @@ export class ApiError extends Error {
 }
 
 export function client({ baseUrl = DEFAULT_API_URL, apiKey, retryMs = 3000 }) {
-    // Every call is safe to send again: reads, an order with an Idempotency-Key, and the
-    // end of a Mac. So a network error, a 5xx, a 429 or "rental_busy" is tried twice more.
+    // Every call is safe to send again: reads, an order with an Idempotency-Key, a start and
+    // a stop. So a network error, a 5xx, a 429 or "rental_busy" is tried twice more.
     async function call(method, path, { body, idempotencyKey, tries = 3 } = {}) {
         for (let attempt = 1; ; attempt++) {
             let res;
@@ -49,10 +50,12 @@ export function client({ baseUrl = DEFAULT_API_URL, apiKey, retryMs = 3000 }) {
         order: (body, idempotencyKey) => call('POST', '/macs', { body, idempotencyKey }),
         mac: id => call('GET', `/macs/${id}`),
         access: id => call('POST', `/macs/${id}/access`, { body: { login: true } }),
-        // Delete: the Mac, its disk and its billing end at once. For a Mac that this action ordered.
-        end: id => call('DELETE', `/macs/${id}`),
-        // Stop keeps the Mac and its files and stops billing; start continues the same Mac.
-        stop: id => call('POST', `/macs/${id}/stop`, { body: {} }),
+        // Stop keeps the Mac and its files and stops the running charge. The API cannot delete a
+        // Mac. autoDeleteMinutes (optional): the Mac is deleted that many minutes after the stop,
+        // never before its free 24 hours end (0 = when they end). Omitted: kept until deleted in
+        // the dashboard, at 1/4 of the plan's daily price per day after the free 24 hours.
+        stop: (id, autoDeleteMinutes) => call('POST', `/macs/${id}/stop`,
+            { body: Number.isSafeInteger(autoDeleteMinutes) && autoDeleteMinutes >= 0 ? { auto_delete_minutes: autoDeleteMinutes } : {} }),
         start: id => call('POST', `/macs/${id}/start`, { body: {} }),
     };
 }
@@ -60,6 +63,10 @@ export function client({ baseUrl = DEFAULT_API_URL, apiKey, retryMs = 3000 }) {
 // States after which the Mac bills nothing more. "stopping" means the end was accepted.
 export const ENDED = ['stopping', 'stopped', 'ended_before_setup', 'failed', 'deleted'];
 export const ACTIVE = ['provisioning', 'ready'];
-// Labels of Macs that this action orders: gha-<run>-<attempt>-<random>-u<deadline, Unix seconds>.
+// Labels of Macs that action 1.0 ordered: gha-<run>-<attempt>-<random>-u<deadline, Unix seconds>.
 export const LABEL = /^gha-\d+-\d+-[0-9a-f]{6}-u(\d{9,11})$/;
+// Labels of Macs that this action orders now and uses again: gha-r-<key>-<random>, where the key
+// is a short hash of the repository and the plan (poolKey). One label per order.
+export const POOL_LABEL = /^gha-r-([0-9a-f]{8})-[0-9a-f]{6}$/;
+export const poolKey = (repository, plan) => createHash('sha256').update(`${repository}\n${plan}`).digest('hex').slice(0, 8);
 export const dollars = cents => `$${(cents / 100).toFixed(2)}`;

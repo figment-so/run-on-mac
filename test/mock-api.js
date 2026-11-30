@@ -14,7 +14,9 @@ export async function startMockApi({
     const offer = JSON.parse(readFileSync(new URL('./fixtures/offer.json', import.meta.url)));
     for (const plan of offer.plans) if (plan.id in available) plan.available_now = available[plan.id];
     const state = { credit, macs: new Map(macs.map(m => [m.id, { polls: 0, accessCalls: 0, spent_cents: 0, ...m }])), orders: new Map(), calls: [] };
-    const view = m => ({ id: m.id, plan: m.plan, period: 'hourly', label: m.label || null, state: m.state, state_reason: null, spent_cents: m.spent_cents, can_start: m.state === 'stopped' && m.can_start !== false, credit_cents: state.credit });
+    const view = m => ({ id: m.id, plan: m.plan, period: 'hourly', label: m.label || null, state: m.state, state_reason: null, spent_cents: m.spent_cents,
+        can_start: m.state === 'stopped' && m.can_start !== false, created_at: m.created_at || null, ready_at: m.ready_at || null,
+        last_started_at: m.last_started_at || null, delete_at: m.delete_at || null, credit_cents: state.credit });
 
     const server = http.createServer(async (req, res) => {
         let raw = '';
@@ -56,11 +58,8 @@ export async function startMockApi({
         const mac = state.macs.get(match[1]);
         if (!mac) return fail(404, 'mac_missing');
         if (!match[2]) {
-            if (req.method === 'DELETE') {
-                mac.deletes = (mac.deletes || 0) + 1;
-                mac.state = 'deleted';
-                return send(200, view(mac));
-            }
+            // The real API has no delete: a person deletes a Mac in the dashboard.
+            if (req.method === 'DELETE') return fail(410, 'delete_in_dashboard');
             mac.polls++;
             if (mac.state === 'provisioning' && mac.polls >= readyAfterPolls) mac.state = 'ready';
             return send(200, view(mac));
@@ -72,16 +71,20 @@ export async function startMockApi({
             return send(200, { id: mac.id, state: 'ready', ssh: { ...ssh, status: 'ready' }, ssh_key: 'none', login: { available: true, account_name: ssh.username, password, expires_at: null } });
         }
         if (match[2] === 'start') {
-            if (mac.state !== 'stopped' || mac.can_start === false) return fail(409, 'start_unavailable');
+            // Another caller started it first (raceStart), or it runs already: the same answer, no charge.
+            if (mac.raceStart) { mac.raceStart = false; mac.state = 'ready'; }
+            if (ACTIVE.includes(mac.state)) return send(200, { ...view(mac), already_running: true });
+            if (mac.state !== 'stopped' || mac.can_start === false || mac.startFails) return fail(409, 'start_unavailable');
             const plan = offer.plans.find(p => p.id === mac.plan);
             if (state.credit < plan.prices_cents.hour) return fail(402, 'credit_required');
             state.credit -= plan.prices_cents.hour;
             mac.spent_cents += plan.prices_cents.hour;
             mac.starts = (mac.starts || 0) + 1;
-            Object.assign(mac, { state: 'provisioning', polls: 0, accessCalls: 0 });
-            return send(200, view(mac));
+            Object.assign(mac, { state: 'provisioning', polls: 0, accessCalls: 0, delete_at: null });
+            return send(200, { ...view(mac), already_running: false });
         }
         mac.stops = (mac.stops || 0) + 1;
+        mac.autoDelete = body?.auto_delete_minutes;
         if (ACTIVE.includes(mac.state)) mac.state = 'stopped';
         return send(200, { ...view(mac), next: 'mock: stopped' });
     });

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startMockApi, API_KEY } from './mock-api.js';
-import { LABEL } from '../src/figment.js';
+import { POOL_LABEL, poolKey } from '../src/figment.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PASSWORD = "correct horse 'battery' $staple";
@@ -56,7 +56,7 @@ async function runAction(t, { api: apiOptions = {}, inputs = {}, env = {}, onMai
     const base = {
         PATH: `${ctx.bin}:${process.env.PATH}`, HOME: process.env.HOME,
         GITHUB_WORKSPACE: ctx.ws, RUNNER_TEMP: path.join(ctx.dir, 'runner-temp'), ...files,
-        GITHUB_RUN_ID: '4242', GITHUB_RUN_ATTEMPT: '1', FIGMENT_TEST_POLL_MS: '20',
+        GITHUB_RUN_ID: '4242', GITHUB_RUN_ATTEMPT: '1', GITHUB_REPOSITORY: 'acme/app', FIGMENT_TEST_POLL_MS: '20',
         FAKE_MAC_HOME: ctx.home, FAKE_MAC_USER: SSH.username, FAKE_MAC_HOST: SSH.host, FAKE_MAC_PORT: String(SSH.port), FAKE_MAC_PASSWORD: PASSWORD,
         FAKE_SSH_LOG: path.join(ctx.dir, 'ssh.log'),
         ...env,
@@ -73,8 +73,11 @@ async function runAction(t, { api: apiOptions = {}, inputs = {}, env = {}, onMai
 }
 
 const oneMac = api => [...api.state.macs.values()][0];
+const hoursAgo = h => new Date(Date.now() - h * 3600_000).toISOString();
 
-test('orders a Mac, runs the commands, brings files back and ends the Mac', async t => {
+const KEY = poolKey('acme/app', 'apple-silicon-vm');
+
+test('orders a Mac, runs the commands, brings files back and stops the Mac', async t => {
     const r = await runAction(t, {
         api: { available: { 'apple-silicon-vm': true } },
         inputs: {
@@ -90,13 +93,12 @@ test('orders a Mac, runs the commands, brings files back and ends the Mac', asyn
     assert.equal(r.outputs['exit-code'], '0');
     assert.equal(r.outputs['spent-cents'], '40');
 
-    // The order: the plan's own allocation values from the offer, and a label with the deadline.
+    // The order: the plan's own allocation values from the offer, and a label for this repository and plan.
     const order = r.api.calls('POST', '/macs')[0];
     const plan = JSON.parse(readFileSync(path.join(ROOT, 'test/fixtures/offer.json'))).plans.find(p => p.id === 'apple-silicon-vm');
     assert.equal(order.body.allocation_revision, plan.allocation_profile.revision);
     assert.equal(order.body.allocation_disclosure_version, plan.allocation_disclosure.version);
-    assert.match(order.body.label, LABEL);
-    assert.ok(Number(LABEL.exec(order.body.label)[1]) * 1000 > Date.now() + 50 * 60_000);
+    assert.equal(POOL_LABEL.exec(order.body.label)?.[1], KEY);
     assert.match(r.main.out, /Plan notice \(m4-shared-disclosure-[^)]+\): 4 shared vCPUs/);
 
     // The work: the copy, the forwarded variable, the runner-only variable not forwarded, the exclude.
@@ -115,14 +117,17 @@ test('orders a Mac, runs the commands, brings files back and ends the Mac', asyn
     assert.ok(r.sshLog.every(entry => !entry.args.join(' ').includes('horse')));
     assert.equal(r.sshLog.filter(entry => entry.password).length, 1, 'one password sign-in, then the key');
 
-    // Deleted once by the main step (a Mac that the action ordered is not kept), not again by the post step.
-    assert.equal(mac.state, 'deleted');
-    assert.equal(mac.deletes, 1);
-    assert.equal(mac.stops || 0, 0);
-    assert.match(r.post.out, /already ended \(deleted\)/);
+    // Stopped once by the main step with auto-delete 0 (deleted when its free day ends), not
+    // again by the post step. The API has no delete, and the action never calls one.
+    assert.equal(mac.state, 'stopped');
+    assert.equal(mac.stops, 1);
+    assert.equal(mac.autoDelete, 0);
+    assert.equal(r.api.calls('DELETE').length, 0);
+    assert.match(r.main.out, /deleted when its free 24 hours end/);
+    assert.match(r.post.out, /already stopped \(stopped\)/);
 });
 
-test('a failing command fails the step, still brings files back and ends the Mac', async t => {
+test('a failing command fails the step, still brings files back and stops the Mac', async t => {
     const r = await runAction(t, {
         api: { available: { 'apple-silicon-vm': true } },
         inputs: { run: 'echo "partial log" > crash.txt\nexit 7', download: 'crash.txt' },
@@ -131,10 +136,10 @@ test('a failing command fails the step, still brings files back and ends the Mac
     assert.equal(r.outputs['exit-code'], '7');
     assert.match(r.main.out, /failed on the Mac with exit code 7/);
     assert.equal(readFileSync(path.join(r.ws, 'figment-mac-output', 'crash.txt'), 'utf8'), 'partial log\n');
-    assert.equal(oneMac(r.api).state, 'deleted');
+    assert.equal(oneMac(r.api).state, 'stopped');
 });
 
-test('max-minutes stops a long command and ends the Mac', async t => {
+test('max-minutes stops a long command and stops the Mac', async t => {
     const r = await runAction(t, {
         api: { available: { 'apple-silicon-vm': true } },
         inputs: { run: 'echo started\nsleep 30', 'max-minutes': '0.05' },
@@ -142,7 +147,7 @@ test('max-minutes stops a long command and ends the Mac', async t => {
     assert.equal(r.main.code, 1);
     assert.equal(r.outputs['exit-code'], '124');
     assert.match(r.main.out, /ran past max-minutes/);
-    assert.equal(oneMac(r.api).state, 'deleted');
+    assert.equal(oneMac(r.api).state, 'stopped');
 });
 
 test('refuses to order when the credit does not cover max-minutes', async t => {
@@ -187,7 +192,7 @@ test('an Intel order sends the Intel compatibility acceptance', async t => {
     assert.match(r.main.out, /Plan notice: This is an Intel macOS VM/);
 });
 
-test('a cancel ends the Mac at once, and the post step finds it ended', async t => {
+test('a cancel stops the Mac at once, and the post step finds it stopped', async t => {
     const r = await runAction(t, {
         api: { available: { 'apple-silicon-vm': true } },
         inputs: { run: 'touch "$HOME/started"\necho run started\nsleep 30' },
@@ -199,12 +204,12 @@ test('a cancel ends the Mac at once, and the post step finds it ended', async t 
     assert.match(r.main.out, /Got SIGINT/);
     assert.ok(existsSync(path.join(r.home, 'started')));
     const mac = oneMac(r.api);
-    assert.equal(mac.state, 'deleted');
-    assert.equal(mac.deletes, 1);
-    assert.match(r.post.out, /already ended/);
+    assert.equal(mac.state, 'stopped');
+    assert.equal(mac.stops, 1);
+    assert.match(r.post.out, /already stopped/);
 });
 
-test('a prepared Mac (mac-id) is started, used, and stopped again with its files; never deleted', async t => {
+test('a prepared Mac (mac-id) is started, used, and stopped again with its files, with no auto-delete', async t => {
     const id = `rent_${'c'.repeat(48)}`;
     const ctx = setup(t, { macs: [{ id, plan: 'apple-silicon-vm-8gb', label: 'xcode mac', state: 'stopped', spent_cents: 500 }] });
     writeFileSync(path.join(ctx.home, 'xcode-installed'), 'yes\n');
@@ -216,17 +221,18 @@ test('a prepared Mac (mac-id) is started, used, and stopped again with its files
     assert.equal(first.post.code, 0, first.post.out);
     const mac = mock.state.macs.get(id);
     assert.equal(mac.state, 'stopped');
-    assert.deepEqual([mac.starts, mac.stops, mac.deletes || 0], [1, 1, 0]);
+    assert.deepEqual([mac.starts, mac.stops], [1, 1]);
+    assert.equal(mac.autoDelete, undefined, 'the stop sends no auto_delete_minutes: kept until deleted in the dashboard');
     assert.equal(first.outputs['mac-id'], id);
     assert.equal(first.outputs['spent-cents'], '80', 'only this run, not the earlier spend of the Mac');
     assert.equal(mock.calls('POST', '/macs').length, 0, 'nothing is ordered');
-    assert.match(first.main.out, /stopped and kept/);
+    assert.match(first.main.out, /kept until you delete it in the dashboard/);
     assert.match(readFileSync(path.join(ctx.ws, 'figment-mac-output', 'figment-mac.log'), 'utf8'), /^yes$/m);
 
     // A second run on the same Mac: the files stay, and the action's old SSH key is replaced.
     const second = await runAction(t, { ctx, mock, inputs });
     assert.equal(second.main.code, 0, second.main.out);
-    assert.deepEqual([mac.starts, mac.stops, mac.deletes || 0], [2, 2, 0]);
+    assert.deepEqual([mac.starts, mac.stops], [2, 2]);
     const keys = readFileSync(path.join(ctx.home, '.ssh', 'authorized_keys'), 'utf8').trim().split('\n');
     assert.equal(keys.filter(k => k.endsWith(' figment-run-on-mac')).length, 1);
 });
@@ -240,20 +246,20 @@ test('a prepared Mac that cannot start is refused before anything is billed', as
     assert.match(r.post.out, /No Mac was ordered/);
 });
 
-test('the post step stops (not deletes) a prepared Mac that the main step left running', async t => {
+test('the post step stops a prepared Mac that the main step left running, with no auto-delete', async t => {
     const ctx = setup(t);
     const id = `rent_${'e'.repeat(48)}`;
     const api = await startMockApi({ ...ctx.apiOptions, macs: [{ id, plan: 'apple-silicon-vm', state: 'ready' }] });
     t.after(() => api.close());
-    const post = await step('post.js', { PATH: process.env.PATH, 'INPUT_API-KEY': API_KEY, 'INPUT_API-URL': api.url, STATE_mac_id: id, STATE_mode: 'reuse' });
+    const post = await step('post.js', { PATH: process.env.PATH, 'INPUT_API-KEY': API_KEY, 'INPUT_API-URL': api.url, STATE_mac_id: id, STATE_mode: 'prepared', STATE_auto_delete: '-1' });
     assert.equal(post.code, 0, post.out);
     assert.equal(api.state.macs.get(id).state, 'stopped');
-    assert.equal(api.state.macs.get(id).deletes || 0, 0);
+    assert.equal(api.state.macs.get(id).autoDelete, undefined);
 });
 
 test('the post step finds a Mac by its label when the main step died before saving its id', async t => {
     const ctx = setup(t);
-    const label = 'gha-4242-1-abcdef-u2000000000';
+    const label = `gha-r-${KEY}-abcdef`;
     const id = `rent_${'a'.repeat(48)}`;
     const other = `rent_${'b'.repeat(48)}`;
     const api = await startMockApi({ ...ctx.apiOptions, macs: [
@@ -263,21 +269,78 @@ test('the post step finds a Mac by its label when the main step died before savi
     t.after(() => api.close());
     const post = await step('post.js', { PATH: process.env.PATH, 'INPUT_API-KEY': API_KEY, 'INPUT_API-URL': api.url, STATE_label: label });
     assert.equal(post.code, 0, post.out);
-    assert.equal(api.state.macs.get(id).state, 'deleted');
+    assert.equal(api.state.macs.get(id).state, 'stopped');
+    assert.equal(api.state.macs.get(id).autoDelete, 0);
     assert.equal(api.state.macs.get(other).state, 'ready');
 });
 
-test('the sweep ends only Macs of this action that are long past their deadline', async t => {
+test('the sweep stops only Macs of this action that are long past their deadline', async t => {
     const past = Math.floor(Date.now() / 1000) - 3600;
     const future = Math.floor(Date.now() / 1000) + 3600;
     const macs = [
         { id: `rent_${'1'.repeat(48)}`, plan: 'apple-silicon-vm', label: `gha-1-1-aaaaaa-u${past}`, state: 'ready' },
         { id: `rent_${'2'.repeat(48)}`, plan: 'apple-silicon-vm', label: `gha-2-1-bbbbbb-u${future}`, state: 'ready' },
         { id: `rent_${'3'.repeat(48)}`, plan: 'apple-silicon-vm', label: 'my dev mac', state: 'ready' },
+        { id: `rent_${'4'.repeat(48)}`, plan: 'apple-silicon-vm', label: `gha-r-${KEY}-cccccc`, state: 'ready', last_started_at: hoursAgo(25) },
+        { id: `rent_${'5'.repeat(48)}`, plan: 'apple-silicon-vm', label: `gha-r-${KEY}-dddddd`, state: 'ready', last_started_at: hoursAgo(1) },
+        { id: `rent_${'6'.repeat(48)}`, plan: 'apple-silicon-vm', label: 'gha-r-00000000-eeeeee', state: 'ready', last_started_at: hoursAgo(25) },
     ];
     // Credit too low for a new order: the run stops after the sweep.
     const r = await runAction(t, { api: { macs, credit: 10, available: { 'apple-silicon-vm': true } } });
     assert.equal(r.main.code, 1);
-    assert.deepEqual([...r.api.state.macs.values()].map(m => m.state), ['deleted', 'ready', 'ready']);
+    assert.deepEqual([...r.api.state.macs.values()].map(m => m.state), ['stopped', 'ready', 'ready', 'stopped', 'ready', 'ready']);
+    assert.deepEqual([...r.api.state.macs.values()].map(m => m.autoDelete), [0, undefined, undefined, 0, undefined, undefined]);
     assert.match(r.main.out, /of an earlier run is still running after its deadline/);
+});
+
+test('a later run of the same repository starts the kept Mac again instead of ordering', async t => {
+    const ctx = setup(t, { available: { 'apple-silicon-vm': true } });
+    const mock = await startMockApi(ctx.apiOptions);
+    t.after(() => mock.close());
+    const first = await runAction(t, { ctx, mock, inputs: { run: 'echo one > "$HOME/marker"' } });
+    assert.equal(first.main.code, 0, first.main.out);
+    const second = await runAction(t, { ctx, mock, inputs: { run: 'cat "$HOME/marker"' } });
+    assert.equal(second.main.code, 0, second.main.out);
+    assert.equal(mock.calls('POST', '/macs').length, 1, 'one order for both runs');
+    const mac = oneMac(mock);
+    assert.deepEqual([mac.starts, mac.stops, mac.state], [1, 2, 'stopped']);
+    assert.equal(second.outputs['mac-id'], first.outputs['mac-id']);
+    assert.match(second.main.out, /Starting the kept Mac/);
+    assert.match(readFileSync(path.join(ctx.ws, 'figment-mac-output', 'figment-mac.log'), 'utf8'), /^one$/m);
+});
+
+test('a kept Mac of another plan, or one that another run started first, is not used', async t => {
+    const intelKept = { id: `rent_${'7'.repeat(48)}`, plan: 'intel-vm', label: `gha-r-${poolKey('acme/app', 'intel-vm')}-aaaaaa`, state: 'stopped' };
+    const raced = { id: `rent_${'8'.repeat(48)}`, plan: 'apple-silicon-vm', label: `gha-r-${KEY}-bbbbbb`, state: 'stopped', raceStart: true };
+    const r = await runAction(t, { api: { available: { 'apple-silicon-vm': true }, macs: [intelKept, raced] } });
+    assert.equal(r.main.code, 0, r.main.out);
+    assert.match(r.main.out, /Another run started Mac rent_8+ first\. Ordering a new Mac\./);
+    assert.equal(r.api.calls('POST', '/macs').length, 1);
+    assert.equal(r.api.state.macs.get(intelKept.id).starts || 0, 0);
+    assert.equal(r.api.state.macs.get(raced.id).stops || 0, 0, 'the other run stops its own Mac');
+});
+
+test('a kept Mac that cannot start any more is replaced by a new order', async t => {
+    const gone = { id: `rent_${'9'.repeat(48)}`, plan: 'apple-silicon-vm', label: `gha-r-${KEY}-cccccc`, state: 'stopped', startFails: true };
+    const r = await runAction(t, { api: { available: { 'apple-silicon-vm': true }, macs: [gone] } });
+    assert.equal(r.main.code, 0, r.main.out);
+    assert.match(r.main.out, /cannot start again\. Ordering a new Mac/);
+    assert.equal(r.api.calls('POST', '/macs').length, 1);
+});
+
+test('auto-delete-minutes: -1 keeps the Mac, a number is sent, a bad value orders nothing', async t => {
+    const keep = await runAction(t, { api: { available: { 'apple-silicon-vm': true } }, inputs: { 'auto-delete-minutes': '-1' } });
+    assert.equal(keep.main.code, 0, keep.main.out);
+    assert.equal(oneMac(keep.api).autoDelete, undefined);
+    assert.match(keep.main.out, /kept until you delete it in the dashboard/);
+
+    const week = await runAction(t, { api: { available: { 'apple-silicon-vm': true } }, inputs: { 'auto-delete-minutes': '10080' } });
+    assert.equal(week.main.code, 0, week.main.out);
+    assert.equal(oneMac(week.api).autoDelete, 10080);
+    assert.match(week.main.out, /deleted 10080 minutes after the stop/);
+
+    const bad = await runAction(t, { inputs: { 'auto-delete-minutes': 'soon' } });
+    assert.equal(bad.main.code, 1);
+    assert.match(bad.main.out, /auto-delete-minutes must be a whole number/);
+    assert.equal(bad.api.calls('POST', '/macs').length, 0);
 });
